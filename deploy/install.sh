@@ -12,7 +12,8 @@ if [ "$REPO_DIR" != "/home/ubuntu/kalshi-btc-bot" ]; then
 fi
 
 # Python environment for the project (the collector itself needs no packages).
-if ! python3 -m venv --help >/dev/null 2>&1; then
+# "venv --help" works even when the venv package is missing, so test ensurepip.
+if ! python3 -c "import ensurepip" >/dev/null 2>&1; then
   sudo apt-get update -y
   sudo apt-get install -y python3-venv
 fi
