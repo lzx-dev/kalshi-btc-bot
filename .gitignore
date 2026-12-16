@@ -1,0 +1,12 @@
+# Secrets: never commit API keys
+.env
+*.pem
+*.key
+bot*.txt
+
+# Collected data
+data/
+
+__pycache__/
+*.pyc
+.venv/
