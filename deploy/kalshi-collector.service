@@ -1,0 +1,19 @@
+[Unit]
+Description=Kalshi BTC data collector (read-only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/kalshi-btc-bot
+ExecStart=/home/ubuntu/kalshi-btc-bot/.venv/bin/python collector.py
+Restart=always
+RestartSec=5
+# Keep the service away from the rest of the system.
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

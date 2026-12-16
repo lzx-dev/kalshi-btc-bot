@@ -27,6 +27,20 @@ Notes:
 - Kalshi's order book lists bids only. A NO bid at price `p` is the same as a YES ask at `1 - p`.
 - Unauthenticated requests are rate limited. The collector backs off and retries when it gets HTTP 429.
 
+## Running on the server
+
+The project runs on an Ubuntu EC2 server. The collector is a systemd service, so it starts at boot and restarts if it crashes.
+
+```bash
+bash deploy/install.sh   # first-time setup: Python environment and the service
+bash deploy/update.sh    # pull the latest code from GitHub and restart
+
+systemctl status kalshi-collector        # is it running?
+journalctl -u kalshi-collector -f        # live log (Ctrl+C to exit)
+```
+
+The data lives on the server in `data/kalshi_btc.sqlite`. The server pulls code with a read-only deploy key and holds no GitHub login.
+
 ## Roadmap
 
 1. Data collector (done)
