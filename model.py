@@ -50,6 +50,28 @@ def fair_probability(spot: float, strike: float, seconds_left: float, vol_per_sq
     return normal_cdf(math.log(spot / strike) / spread)
 
 
+def fair_probability_in_window(spot: float, strike: float, observed_sum: float, observed_count: int,
+                               vol_per_sqrt_sec: float) -> float:
+    """Same probability once the settlement minute has started and part of the average is known.
+
+    observed_sum / observed_count: total and number of the one-second index prices already
+    published inside the 60-second settlement window. The remaining prices must average
+    at least (60 x strike - observed_sum) / remaining for the market to resolve YES.
+    """
+    remaining = int(SETTLEMENT_WINDOW) - observed_count
+    if remaining <= 0:
+        return 1.0 if observed_sum / SETTLEMENT_WINDOW >= strike else 0.0
+    needed = (SETTLEMENT_WINDOW * strike - observed_sum) / remaining
+    if needed <= 0:
+        return 1.0
+    # Variance of the average of the next `remaining` random-walk prices, in seconds.
+    n = remaining
+    spread = vol_per_sqrt_sec * math.sqrt((n + 1) * (2 * n + 1) / (6.0 * n))
+    if spread <= 0:
+        return 1.0 if spot >= needed else 0.0
+    return normal_cdf(math.log(spot / needed) / spread)
+
+
 def ewma_volatility(closes: list[float], step_seconds: float = 60.0, halflife_steps: float = 30.0) -> float | None:
     """Volatility per square-root second from evenly spaced closes, recent moves weighted more.
 

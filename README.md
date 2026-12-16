@@ -46,6 +46,28 @@ python -m unittest discover tests
 
 The model is fitted on the earlier 70% of markets and judged on the later 30%. Kalshi does not publish past order books, so the backtest works from minute candles; the live collector's 5-second order books will make fills more realistic later.
 
+## Stage 3: more ideas, and a day of tick data
+
+| File | What it does |
+| --- | --- |
+| `trend.py` | Tests a trend (momentum) version of the model and "wait for a special situation" rules on the same history |
+| `ticks.py` | Imports one day of tick-level data (full order book, every trade, the BRTI index each second) into `data/ticks.sqlite` |
+| `tick_analysis.py` | Second-by-second tests on that day: is the sample genuine, does Kalshi lag the index, do fast trades or order-book signals pay after fees |
+
+```bash
+python trend.py
+
+# One free sample day (about 1.8 GB) from a third-party vendor. Keep it outside the repo.
+mkdir -p ~/tickdata && cd ~/tickdata
+curl -LO https://github.com/outcometick/kalshi-data-samples/releases/latest/download/kalshi-data-samples.tar.gz
+tar -xzf kalshi-data-samples.tar.gz
+cd ~/kalshi-btc-bot
+python ticks.py ~/tickdata/kalshi-data-samples     # about 3 minutes
+python tick_analysis.py
+```
+
+Third-party data is treated as untrusted input: `tick_analysis.py` starts by checking it against Kalshi's own records (strikes, results, settlement values, minute quotes and volume).
+
 ## Running on the server
 
 The project runs on an Ubuntu EC2 server. The collector is a systemd service, so it starts at boot and restarts if it crashes.
@@ -63,7 +85,7 @@ The data lives on the server in `data/kalshi_btc.sqlite`. The server pulls code 
 ## Roadmap
 
 1. Data collector (done)
-2. Pricing model and backtest, with fees (baseline done)
+2. Pricing model and backtest, with fees (baseline, trend, special-situation and tick-data tests done; none has shown a reliable edge after fees yet)
 3. Paper trading and risk limits
 4. Live trading with small sizes
 

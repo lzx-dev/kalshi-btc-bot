@@ -1,7 +1,8 @@
 import math
 import unittest
 
-from model import effective_seconds, ewma_volatility, fair_probability, taker_fee
+from model import (effective_seconds, ewma_volatility, fair_probability,
+                   fair_probability_in_window, taker_fee)
 
 
 class FairProbabilityTest(unittest.TestCase):
@@ -27,6 +28,23 @@ class FairProbabilityTest(unittest.TestCase):
         vol = 15 / 44_400 / math.sqrt(60)
         self.assertAlmostEqual(fair_probability(44_430, 44_400, 300, vol), 0.83, places=2)
 
+
+
+class InWindowTest(unittest.TestCase):
+    def test_everything_observed_is_decided(self):
+        self.assertEqual(fair_probability_in_window(50_000, 50_000, 60 * 50_001, 60, 1e-4), 1.0)
+        self.assertEqual(fair_probability_in_window(50_000, 50_000, 60 * 49_999, 60, 1e-4), 0.0)
+
+    def test_prices_already_banked_shift_the_odds(self):
+        # 30 prices at 50,100 are in; the last 30 only need to average 49,900.
+        banked = fair_probability_in_window(50_000, 50_000, 30 * 50_100, 30, 1e-4)
+        behind = fair_probability_in_window(50_000, 50_000, 30 * 49_900, 30, 1e-4)
+        self.assertGreater(banked, 0.9)
+        self.assertAlmostEqual(banked + behind, 1.0, places=3)
+
+    def test_nothing_observed_matches_the_start_of_the_window(self):
+        early = fair_probability_in_window(50_020, 50_000, 0.0, 0, 1e-4)
+        self.assertAlmostEqual(early, fair_probability(50_020, 50_000, 60, 1e-4), places=2)
 
 class EffectiveSecondsTest(unittest.TestCase):
     def test_settlement_average_removes_forty_seconds(self):
