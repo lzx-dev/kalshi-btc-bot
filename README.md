@@ -27,6 +27,25 @@ Notes:
 - Kalshi's order book lists bids only. A NO bid at price `p` is the same as a YES ask at `1 - p`.
 - Unauthenticated requests are rate limited. The collector backs off and retries when it gets HTTP 429.
 
+## Stage 2: fair-price model and backtest
+
+| File | What it does |
+| --- | --- |
+| `backfill.py` | Downloads past markets, their 1-minute candles and Coinbase BTC minute prices into `data/history.sqlite` |
+| `model.py` | The fair-price model: chance that BTC ends at or above the strike, plus Kalshi's fee formula |
+| `dataset.py` | Lines history up into one row per market per minute |
+| `evaluate.py` | Calibration and accuracy of the model, compared with Kalshi's own prices |
+| `backtest.py` | Simulated trading with fees: taker (instant and delayed fills) and maker |
+
+```bash
+python backfill.py --days 30     # a few minutes; safe to re-run, it only fetches what is missing
+python evaluate.py
+python backtest.py
+python -m unittest discover tests
+```
+
+The model is fitted on the earlier 70% of markets and judged on the later 30%. Kalshi does not publish past order books, so the backtest works from minute candles; the live collector's 5-second order books will make fills more realistic later.
+
 ## Running on the server
 
 The project runs on an Ubuntu EC2 server. The collector is a systemd service, so it starts at boot and restarts if it crashes.
@@ -44,7 +63,7 @@ The data lives on the server in `data/kalshi_btc.sqlite`. The server pulls code 
 ## Roadmap
 
 1. Data collector (done)
-2. Pricing model and backtest, with fees
+2. Pricing model and backtest, with fees (baseline done)
 3. Paper trading and risk limits
 4. Live trading with small sizes
 

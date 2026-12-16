@@ -101,11 +101,11 @@ def get_json(url: str, params: dict | None = None, retries: int = 4, timeout: fl
             retryable = err.code == 429 or err.code >= 500
             if not retryable or attempt == retries:
                 raise
-            log.warning("HTTP %s from %s, retrying in %.0fs", err.code, url, delay)
+            log.warning("HTTP %s from %s, retrying in %.0fs", err.code, url.split("?")[0], delay)
         except (urllib.error.URLError, TimeoutError) as err:
             if attempt == retries:
                 raise
-            log.warning("%s from %s, retrying in %.0fs", err, url, delay)
+            log.warning("%s from %s, retrying in %.0fs", err, url.split("?")[0], delay)
         time.sleep(delay)
         delay *= 2
 
