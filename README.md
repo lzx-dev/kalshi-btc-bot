@@ -76,6 +76,9 @@ Whether a resting order filled can only be judged from actual trades. The collec
 | File | What it does |
 | --- | --- |
 | `trades.py` | Downloads every trade of settled markets from Kalshi's public API (no key needed; old markets are still served) and keeps per-second totals in `data/trades.sqlite`. Runs as the `kalshi-trades` service |
+| `maker_research.py` | Why the market-making simulation loses: fill check against the live test, loss breakdown, 21 variants, day by day, and the effect of stale prices |
+| `spot_history.py` | Coinbase's BTC price for every second of the last days, from its public trade history |
+| `trend_test.py` | Tests following a big move as a taker, after fees, on the per-second trades |
 | `live_maker.py` | The live version of `maker_sim.py`. A dry run by default: it logs the orders it would place and places nothing |
 
 ```bash
