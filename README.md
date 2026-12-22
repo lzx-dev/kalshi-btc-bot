@@ -53,6 +53,7 @@ The model is fitted on the earlier 70% of markets and judged on the later 30%. K
 | `trend.py` | Tests a trend (momentum) version of the model and "wait for a special situation" rules on the same history |
 | `ticks.py` | Imports one day of tick-level data (full order book, every trade, the BRTI index each second) into `data/ticks.sqlite` |
 | `tick_analysis.py` | Second-by-second tests on that day: is the sample genuine, does Kalshi lag the index, do fast trades or order-book signals pay after fees |
+| `maker_sim.py` | Simulates market making: small resting orders either side of fair value, re-priced as it moves, held to settlement. Runs on the tick day (`--ticks`), the minute history (`--history`) or the collector's snapshots (`--collector`) |
 
 ```bash
 python trend.py
@@ -64,7 +65,11 @@ tar -xzf kalshi-data-samples.tar.gz
 cd ~/kalshi-btc-bot
 python ticks.py ~/tickdata/kalshi-data-samples     # about 3 minutes
 python tick_analysis.py
+python maker_sim.py --ticks data/ticks.sqlite      # certain fills, orders re-priced every 5 seconds
+python maker_sim.py --history data/history.sqlite  # certain fills, orders re-priced once a minute
 ```
+
+Whether a resting order filled can only be judged from actual trades. The collector's 5-second snapshots hold no trades, and on the tick day they turned a profit into a loss, so `maker_sim.py --collector` is a pessimistic view only.
 
 Third-party data is treated as untrusted input: `tick_analysis.py` starts by checking it against Kalshi's own records (strikes, results, settlement values, minute quotes and volume).
 
