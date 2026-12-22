@@ -7,7 +7,8 @@ maker_research.py uses it to measure how much a slow reaction costs.
 
     python spot_history.py --days 7
 
-It can be stopped and restarted: it carries on where it left off.
+It can be stopped and restarted: it carries on where it left off. A later run
+only fetches what is newer than the prices already stored.
 """
 
 from __future__ import annotations
@@ -67,9 +68,15 @@ def main() -> None:
     Path(args.db).parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(args.db)
     db.executescript(SCHEMA)
-    start = time.time() - args.days * 86400
-    saved = db.execute("SELECT value FROM progress WHERE name = 'after'").fetchone()
-    after = saved[0] if saved else None
+    saved = dict(db.execute("SELECT name, value FROM progress"))
+    if "after" in saved and "stop" in saved:      # an earlier run was interrupted: finish it
+        after, start = saved["after"], float(saved["stop"])
+    else:
+        after, start = None, time.time() - args.days * 86400
+        oldest, newest = db.execute("SELECT min(ts), max(ts) FROM spot_seconds").fetchone()
+        if oldest is not None and oldest <= start + 3600:
+            start = float(newest)     # the older part is already stored
+        db.execute("INSERT OR REPLACE INTO progress VALUES ('stop', ?)", (int(start),))
     pages = 0
     while True:
         trades = page(after)
@@ -85,6 +92,7 @@ def main() -> None:
         if _epoch(trades[-1]["time"]) < start:
             break
         time.sleep(PAUSE)
+    db.execute("DELETE FROM progress")
     db.commit()
     count, first, last = db.execute("SELECT count(*), min(ts), max(ts) FROM spot_seconds").fetchone()
     log.info("done: %d seconds with a price, %s to %s", count,

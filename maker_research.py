@@ -16,6 +16,11 @@ live test when there is one.
   4. Speed (needs --spot-seconds from spot_history.py): the same baseline with
      fair value computed from a Coinbase price that is 0, 1, 2 ... seconds old
      when the orders go out.
+  5. Fast version (needs --spot-seconds and the one-per-second order books the
+     collector records since 22 December 2026): orders re-priced every 1, 2 or
+     5 seconds from fresh prices, going live 0, 1 or 2 seconds after the
+     decision. This is the test of whether a bot that reacts within a second
+     would make money.
 
 To keep the comparison honest the variants were fixed before looking at results;
 choose on the earlier 60% of markets and confirm on the later 40%.
@@ -345,6 +350,58 @@ def speed(paths: list[Path], collector: str, spot_path: str) -> None:
     print("   If speed is what matters, results should fall steadily as the delay grows.")
 
 
+# ---------- 5. fast version ----------
+
+TOUCH_SHARE = 0.31     # share of "traded at our price only" orders that were filled in the live test
+
+
+def fast(collector: str, trades_path: str, spot_path: str) -> None:
+    db = sqlite3.connect(f"file:{spot_path}?mode=ro", uri=True)
+    prices = dict(db.execute("SELECT ts, price FROM spot_seconds"))
+    db.close()
+    first, last = min(prices), max(prices)
+    tdb = sqlite3.connect(f"file:{trades_path}?mode=ro", uri=True)
+    every_second = [p for p in load_collector(collector, trades_path, 1.0)
+                    if len(p.ts) >= 700 and first <= p.ts[0] - 3600 and last >= p.close_ts - 60]
+    dense = {p.ticker for p in every_second}
+    print(f"\n5. Fast version: {len(dense)} markets with an order book every second")
+    if len(dense) < 20:
+        print("   not enough yet; the collector records one book a second since 22 December 2026")
+        return
+    seconds = {t: {s: (sold, bought) for s, sold, bought in tdb.execute(
+        "SELECT ts, no_low, yes_high FROM trade_seconds WHERE ticker = ?", (t,))} for t in dense}
+    cut = int(len(dense) * 0.6)
+    print("   baseline strategy, fair value from per-second Coinbase prices; profit in $ for 10 contracts per fill")
+    print(f"   'at {TOUCH_SHARE:.0%}': estimate when {TOUCH_SHARE:.0%} of the orders that were only touched get filled, as in the live test")
+    print(f"   {'re-priced':<11}{'live after':<12}{'quote':>6}{'fills':>7}{'1 min':>8}{'certain $':>11}{'t':>6}{'early t':>8}{'late t':>7}"
+          f"{'optimistic $':>14}{'t':>6}{'late t':>7}{f'at {TOUCH_SHARE:.0%} $':>11}")
+    for step in (1, 2, 5):
+        group = every_second if step == 1 else [p for p in load_collector(collector, trades_path, float(step))
+                                                if p.ticker in dense]
+        group = refair(group, collector, prices, 0)
+        for delay in (0, 1, 2):
+            for p in group:    # orders are live for `step` whole seconds, starting `delay` after the decision
+                p.low, p.high = [], []
+                for ts in p.ts:
+                    begin = math.ceil(ts) + delay
+                    hit = [seconds[p.ticker][s] for s in range(begin, begin + step) if s in seconds[p.ticker]]
+                    sold = [x[0] for x in hit if x[0] is not None]
+                    bought = [x[1] for x in hit if x[1] is not None]
+                    p.low.append(min(sold) if sold else None)
+                    p.high.append(max(bought) if bought else None)
+            for offset in (0.01, 0.03, 0.05):
+                v = Variant("fast", offset=offset)
+                sure, hope = simulate(group, v, "trade"), simulate(group, v, "touch")
+                count, _, mark, total, t = summary(sure)
+                _, _, _, total_hope, t_hope = summary(hope)
+                print(f"   {f'every {step}s':<11}{f'{delay}s':<12}{offset * 100:>5.0f}c{count:>7}{mark:>7.2f}c{total:>11.0f}{t:>6.2f}"
+                      f"{summary(sure[:cut])[4]:>8.2f}{summary(sure[cut:])[4]:>7.2f}{total_hope:>14.0f}{t_hope:>6.2f}"
+                      f"{summary(hope[cut:])[4]:>7.2f}{total + TOUCH_SHARE * (total_hope - total):>11.0f}")
+    tdb.close()
+    print("   The idea passes only if certain fills with no delay are clearly positive (t above 2) and the result")
+    print("   falls as the delay grows. A bot built for this must then actually be that fast.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--collector", default="data/kalshi_btc.sqlite")
@@ -361,6 +418,7 @@ def main() -> None:
     by_day(paths)
     if args.spot_seconds:
         speed(paths, args.collector, args.spot_seconds)
+        fast(args.collector, args.trades, args.spot_seconds)
 
 
 if __name__ == "__main__":

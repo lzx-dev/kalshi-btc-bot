@@ -156,8 +156,9 @@ def record_quote(db: sqlite3.Connection, m: dict, now: float) -> None:
     )
 
 
-def record_orderbook(db: sqlite3.Connection, ticker: str, depth: int, now: float) -> None:
-    book = get_json(f"{KALSHI_BASE}/markets/{ticker}/orderbook", {"depth": depth}).get("orderbook_fp") or {}
+def record_orderbook(db: sqlite3.Connection, ticker: str, depth: int, now: float, retries: int = 4) -> None:
+    book = get_json(f"{KALSHI_BASE}/markets/{ticker}/orderbook", {"depth": depth}, retries=retries, timeout=5.0)
+    book = book.get("orderbook_fp") or {}
     db.execute(
         "INSERT INTO orderbooks VALUES (?, ?, ?, ?)",
         (now, ticker, json.dumps(book.get("yes_dollars") or []), json.dumps(book.get("no_dollars") or [])),
@@ -172,8 +173,18 @@ def record_spot(db: sqlite3.Connection, now: float) -> None:
     )
 
 
-def collect_once(db: sqlite3.Connection, series: str, depth: int, refresh_settled: bool) -> int:
-    """One polling cycle. Each feed fails independently so one outage doesn't stop the rest."""
+def collect_books(db: sqlite3.Connection, tickers: list[str], depth: int) -> None:
+    """An extra order book snapshot between full cycles, stamped with the time of the request."""
+    for ticker in tickers:
+        try:
+            record_orderbook(db, ticker, depth, time.time(), retries=0)
+        except Exception as err:  # noqa: BLE001 - the next snapshot is a second away
+            log.warning("order book for %s failed: %s", ticker, err)
+    db.commit()
+
+
+def collect_once(db: sqlite3.Connection, series: str, depth: int, refresh_settled: bool) -> list[str]:
+    """One polling cycle; returns the open tickers. Each feed fails independently so one outage doesn't stop the rest."""
     now = time.time()
     try:
         record_spot(db, now)
@@ -190,7 +201,7 @@ def collect_once(db: sqlite3.Connection, series: str, depth: int, refresh_settle
         upsert_market(db, m, now)
         record_quote(db, m, now)
         try:
-            record_orderbook(db, m["ticker"], depth, now)
+            record_orderbook(db, m["ticker"], depth, time.time())
         except Exception as err:  # noqa: BLE001
             log.error("order book for %s failed: %s", m["ticker"], err)
 
@@ -202,13 +213,15 @@ def collect_once(db: sqlite3.Connection, series: str, depth: int, refresh_settle
             log.error("settled markets failed: %s", err)
 
     db.commit()
-    return len(open_markets)
+    return [m["ticker"] for m in open_markets]
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--series", default="KXBTC15M", help="Kalshi series ticker (default: KXBTC15M)")
     parser.add_argument("--interval", type=float, default=5.0, help="seconds between polls (default: 5)")
+    parser.add_argument("--book-interval", type=float, default=1.0,
+                        help="seconds between order book snapshots (default: 1; set to --interval for one per poll)")
     parser.add_argument("--depth", type=int, default=10, help="order book levels per side (default: 10)")
     parser.add_argument("--db", default="data/kalshi_btc.sqlite", help="SQLite file to write")
     parser.add_argument("--duration", type=float, default=0, help="stop after this many seconds (0 = run forever)")
@@ -219,7 +232,8 @@ def main() -> None:
     db = sqlite3.connect(args.db)
     db.executescript(SCHEMA)
 
-    log.info("collecting %s every %.0fs into %s (Ctrl+C to stop)", args.series, args.interval, args.db)
+    log.info("collecting %s every %.0fs, order books every %.0fs, into %s (Ctrl+C to stop)",
+             args.series, args.interval, min(args.book_interval, args.interval), args.db)
     started = time.monotonic()
     last_settled = float("-inf")
     try:
@@ -228,10 +242,16 @@ def main() -> None:
             refresh_settled = cycle_start - last_settled >= 60
             if refresh_settled:
                 last_settled = cycle_start
-            count = collect_once(db, args.series, args.depth, refresh_settled)
-            log.info("%s open market(s) logged at %s", count, datetime.now(timezone.utc).strftime("%H:%M:%S UTC"))
+            tickers = collect_once(db, args.series, args.depth, refresh_settled)
+            log.info("%s open market(s) logged at %s", len(tickers), datetime.now(timezone.utc).strftime("%H:%M:%S UTC"))
             if args.duration and time.monotonic() - started >= args.duration:
                 break
+            # Order books again every --book-interval until the next full cycle is due.
+            due = cycle_start + args.book_interval
+            while tickers and args.book_interval > 0 and due < cycle_start + args.interval - 0.2:
+                time.sleep(max(0.0, due - time.monotonic()))
+                collect_books(db, tickers, args.depth)
+                due += args.book_interval
             time.sleep(max(0.0, args.interval - (time.monotonic() - cycle_start)))
     except KeyboardInterrupt:
         log.info("stopped")

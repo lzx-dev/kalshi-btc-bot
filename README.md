@@ -16,7 +16,7 @@ A trading bot for Kalshi's Bitcoin prediction markets, built in stages. Stage 1 
 Run it (Python 3.10+, no packages to install):
 
 ```bash
-python collector.py                  # every 5 seconds until Ctrl+C
+python collector.py                  # quotes every 5 seconds, order books every second, until Ctrl+C
 python collector.py --interval 10    # slower polling
 python collector.py --series KXBTCD  # a different Kalshi series
 ```
@@ -91,6 +91,25 @@ Live mode (`--live`) trades real money. It is meant for a small test that a pers
 
 Third-party data is treated as untrusted input: `tick_analysis.py` starts by checking it against Kalshi's own records (strikes, results, settlement values, minute quotes and volume).
 
+## Where things stand (22 December 2026)
+
+Nothing tested so far beats the market after costs, judged by a t-stat above 2 on markets the rule was not chosen on.
+
+- Fair-value model against the market, as a taker: no edge (36 days of minute data, one day of tick data).
+- Market making with resting orders: in a live test with one-contract orders (94 fills, two rounds) orders whose price was traded through were filled 94% of the time and lost about 0.8c each a minute later; orders that were only touched were filled 31% of the time and are where the profit is. On 559 markets with real trades the strategy loses with certain fills and is about break-even at the live fill rate. None of 21 variants fixes it; fresher prices do not either.
+- Following big moves as a taker (`trend_test.py`, 777 markets): momentum is about as large as the fee, so the result is zero after costs; fading loses.
+- Open question: on the one tick-data day (9 December) market making was positive when orders went live with no delay (t about 2) and lost that within two seconds of delay. Whether a bot that reacts within a second would make money cannot be told from 5-second snapshots, so the collector now stores the order book every second.
+
+Next step, after about two weeks of one-second order books (from 5 January 2027):
+
+```bash
+python spot_history.py --days 15                      # Coinbase price for every second, about an hour
+python maker_research.py --collector data/kalshi_btc.sqlite --trades data/trades.sqlite \
+    --live data/live_maker.sqlite --spot-seconds data/spot_seconds.sqlite
+```
+
+Read section 5 ("Fast version"). The idea survives only if certain fills with no delay are clearly positive (t above 2), on the earlier and the later markets, and the result falls as the delay grows. Only then is it worth building an event-driven bot on Kalshi's WebSocket feed.
+
 ## Running on the server
 
 The project runs on an Ubuntu EC2 server. The collector and the trade downloader are systemd services, so they start at boot and restart if they crash.
@@ -107,7 +126,7 @@ The data lives on the server in `data/kalshi_btc.sqlite` (snapshots) and `data/t
 
 ## Roadmap
 
-1. Data collector (done)
+1. Data collector (done; order books every second since 22 December 2026)
 2. Pricing model and backtest, with fees (baseline, trend, special-situation and tick-data tests done; none has shown a reliable edge after fees yet)
 3. Market-making simulation on real trades (in progress)
 4. Supervised live test with one-contract orders (`live_maker.py`, dry run by default)
