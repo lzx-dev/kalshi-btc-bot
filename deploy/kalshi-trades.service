@@ -1,0 +1,19 @@
+[Unit]
+Description=Kalshi BTC trade downloader (read-only, public data)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/kalshi-btc-bot
+ExecStart=/home/ubuntu/kalshi-btc-bot/.venv/bin/python trades.py --days 8 --follow
+Restart=always
+RestartSec=30
+# Keep the service away from the rest of the system.
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

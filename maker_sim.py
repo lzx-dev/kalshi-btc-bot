@@ -21,13 +21,15 @@ Three data sources, with different ways of deciding whether an order was filled:
                moved through its price ("sure": the other side's best quote reached
                it; "likely": every competing order at that price or better is gone).
                Fills that happened and bounced back inside 5 seconds are missed,
-               which makes this view pessimistic.
+               which makes this view pessimistic. Add --trades (from trades.py) to
+               judge fills from the real trades between snapshots instead: an order
+               counts as filled when a taker traded strictly through its price.
 
 Profit is counted per market and the t-stat treats each market as one observation.
 
     python maker_sim.py --ticks data/ticks.sqlite
     python maker_sim.py --history data/history.sqlite
-    python maker_sim.py --collector data/kalshi_btc.sqlite
+    python maker_sim.py --collector data/kalshi_btc.sqlite --trades data/trades.sqlite
 """
 
 from __future__ import annotations
@@ -110,8 +112,33 @@ def _epoch(text: str) -> float:
     return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
 
 
-def load_collector(path: str) -> list[Path]:
+def trade_ranges(seconds: dict[int, tuple], times: list[float], step: float) -> tuple[list, list]:
+    """What takers did while each snapshot's orders were resting.
+
+    seconds: {second: (lowest YES price at which takers sold YES, highest at which takers bought YES)}.
+    Orders placed at snapshot i rest until snapshot i+1. Only whole seconds inside that span count,
+    which also leaves a fraction of a second for our order to reach the exchange.
+    """
+    lows, highs = [], []
+    for i, start in enumerate(times):
+        end = times[i + 1] if i + 1 < len(times) and times[i + 1] - start <= 2.5 * step else start + step
+        low = high = None
+        for second in range(math.ceil(start), math.floor(end)):
+            sold, bought = seconds.get(second, (None, None))
+            if sold is not None and (low is None or sold < low):
+                low = sold
+            if bought is not None and (high is None or bought > high):
+                high = bought
+        lows.append(low)
+        highs.append(high)
+    return lows, highs
+
+
+def load_collector(path: str, trades: str | None = None) -> list[Path]:
+    """The collector's 5-second snapshots; with `trades` (from trades.py), also the real trades between them."""
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    tdb = sqlite3.connect(f"file:{trades}?mode=ro", uri=True) if trades else None
+    have_trades = {t for (t,) in tdb.execute("SELECT ticker FROM trade_markets")} if tdb else set()
     spot = db.execute("SELECT ts, price FROM spot WHERE price IS NOT NULL ORDER BY ts").fetchall()
     spot_ts = [t for t, _ in spot]
 
@@ -140,7 +167,7 @@ def load_collector(path: str) -> list[Path]:
         if hi - lo >= 6:
             recent_basis.append(strike - sum(p for _, p in spot[lo:hi]) / (hi - lo))
             del recent_basis[:-BASIS_WINDOW_MARKETS]
-        if result not in ("yes", "no") or not recent_basis:
+        if result not in ("yes", "no") or not recent_basis or (tdb and ticker not in have_trades):
             continue
         basis = statistics.median(recent_basis)
         p = Path(ticker, close_ts, 1 if result == "yes" else 0, 5.0)
@@ -156,8 +183,14 @@ def load_collector(path: str) -> list[Path]:
             p.low.append(None)
             p.high.append(None)
         if len(p.ts) > 100 and sum(f is not None for f in p.fair) > len(p.fair) * 0.6:
+            if tdb:
+                seconds = {ts: (sold, bought) for ts, sold, bought in tdb.execute(
+                    "SELECT ts, no_low, yes_high FROM trade_seconds WHERE ticker = ?", (ticker,))}
+                p.low, p.high = trade_ranges(seconds, p.ts, p.step)
             out.append(p)
     db.close()
+    if tdb:
+        tdb.close()
     return out
 
 
@@ -182,6 +215,17 @@ def load_history(path: str) -> list[Path]:
 
 # ---------- simulation ----------
 
+def quote_prices(middle: float, offset: float, bid: float, ask: float) -> tuple[float, float]:
+    """Our YES bid and YES offer `offset` either side of `middle`, on the cent grid, never crossing the market.
+
+    The offer is a resting bid for NO at one minus its price.
+    """
+    eps = 1e-9
+    buy = min(math.floor((middle - offset) * 100 + eps) / 100, round(ask - 0.01, 2))
+    sell = max(math.ceil((middle + offset) * 100 - eps) / 100, round(bid + 0.01, 2))
+    return buy, sell
+
+
 def simulate(paths: list[Path], offset: float, center: str, rule: str) -> list[list[Fill]]:
     """Fills per market for quotes `offset` either side of fair value (or of the market mid).
 
@@ -202,9 +246,7 @@ def simulate(paths: list[Path], offset: float, center: str, rule: str) -> list[l
                 continue
             mid = p.mid(i)
             middle = p.fair[i] if center == "fair" else mid
-            # Our YES bid and YES offer (the offer is a resting bid for NO), on the cent grid, never crossing.
-            buy = min(math.floor((middle - offset) * 100 + eps) / 100, round(p.ask[i] - 0.01, 2))
-            sell = max(math.ceil((middle + offset) * 100 - eps) / 100, round(p.bid[i] + 0.01, 2))
+            buy, sell = quote_prices(middle, offset, p.bid[i], p.ask[i])
 
             if rule in ("trade", "touch"):
                 low, high = p.low[i], p.high[i]
@@ -286,6 +328,7 @@ def main() -> None:
     source.add_argument("--collector", help="the live collector's database")
     source.add_argument("--history", help="minute history from backfill.py (orders re-priced once a minute)")
     parser.add_argument("--step", type=int, default=5, help="seconds between re-pricing, tick data only (default 5)")
+    parser.add_argument("--trades", help="with --collector: trade database from trades.py, for real fills")
     args = parser.parse_args()
 
     if args.ticks:
@@ -301,12 +344,17 @@ def main() -> None:
         groups = [("all markets", paths), ("earlier 70% of markets", paths[:cut]), ("later 30% of markets", paths[cut:])]
         print(f"{len(paths)} markets from minute history, orders re-priced once a minute")
     else:
-        paths = load_collector(args.collector)
-        rules = [("sure", "the market moved through our price by the next snapshot (certain fill)"),
-                 ("likely", "competing orders at our price were gone by the next snapshot (probable fill)")]
+        paths = load_collector(args.collector, args.trades)
+        if args.trades:
+            rules = [("trade", "a taker traded through our price before the next snapshot (certain fill)"),
+                     ("touch", "a taker traded at our price, assuming we were first in line (optimistic)")]
+        else:
+            rules = [("sure", "the market moved through our price by the next snapshot (certain fill)"),
+                     ("likely", "competing orders at our price were gone by the next snapshot (probable fill)")]
         cut = int(len(paths) * 0.6)
         groups = [("all markets", paths), ("earlier 60% of markets", paths[:cut]), ("later 40% of markets", paths[cut:])]
-        print(f"{len(paths)} settled markets from the collector's 5-second snapshots")
+        print(f"{len(paths)} settled markets from the collector's 5-second snapshots"
+              + (" and real trades" if args.trades else ""))
     print(f"{CLIP} contracts per fill, one-sided position capped at {CAP} per market, held to settlement, no maker fee\n")
 
     for center, title in (("fair", "Quotes placed around our model's fair value"),

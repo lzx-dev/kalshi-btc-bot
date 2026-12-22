@@ -69,31 +69,46 @@ python maker_sim.py --ticks data/ticks.sqlite      # certain fills, orders re-pr
 python maker_sim.py --history data/history.sqlite  # certain fills, orders re-priced once a minute
 ```
 
-Whether a resting order filled can only be judged from actual trades. The collector's 5-second snapshots hold no trades, and on the tick day they turned a profit into a loss, so `maker_sim.py --collector` is a pessimistic view only.
+Whether a resting order filled can only be judged from actual trades. The collector's 5-second snapshots hold no trades, and on the tick day they turned a profit into a loss, so `maker_sim.py --collector` on its own is a pessimistic view only. `trades.py` fills that gap.
+
+## Stage 4: real trades, and a supervised live test
+
+| File | What it does |
+| --- | --- |
+| `trades.py` | Downloads every trade of settled markets from Kalshi's public API (no key needed; old markets are still served) and keeps per-second totals in `data/trades.sqlite`. Runs as the `kalshi-trades` service |
+| `live_maker.py` | The live version of `maker_sim.py`. A dry run by default: it logs the orders it would place and places nothing |
+
+```bash
+python trades.py --days 7                          # about half a minute per market
+python maker_sim.py --collector data/kalshi_btc.sqlite --trades data/trades.sqlite
+python live_maker.py                               # dry run, logs to data/live_maker.sqlite
+```
+
+Live mode (`--live`) trades real money. It is meant for a small test that a person starts and watches: it refuses to start without a terminal and a typed confirmation, places post-only orders of one contract that expire by themselves a minute before each close, caps the position per market, stops at a loss limit, a balance floor, a time limit or when a file `data/STOP` appears, and cancels its orders on the way out. The order code follows Kalshi's published API but has not been run against a real account yet. `--demo` uses Kalshi's demo exchange (a separate account with play money).
 
 Third-party data is treated as untrusted input: `tick_analysis.py` starts by checking it against Kalshi's own records (strikes, results, settlement values, minute quotes and volume).
 
 ## Running on the server
 
-The project runs on an Ubuntu EC2 server. The collector is a systemd service, so it starts at boot and restarts if it crashes.
+The project runs on an Ubuntu EC2 server. The collector and the trade downloader are systemd services, so they start at boot and restart if they crash.
 
 ```bash
-bash deploy/install.sh   # first-time setup: Python environment and the service
-bash deploy/update.sh    # pull the latest code from GitHub and restart
+bash deploy/install.sh   # first-time setup: Python environment and the services
+bash deploy/update.sh    # pull the latest code and restart the services whose code changed
 
-systemctl status kalshi-collector        # is it running?
-journalctl -u kalshi-collector -f        # live log (Ctrl+C to exit)
+systemctl status kalshi-collector kalshi-trades   # are they running?
+journalctl -u kalshi-collector -f                 # live log (Ctrl+C to exit)
 ```
 
-The data lives on the server in `data/kalshi_btc.sqlite`. The server pulls code with a read-only deploy key and holds no GitHub login.
+The data lives on the server in `data/kalshi_btc.sqlite` (snapshots) and `data/trades.sqlite` (trades). The server pulls code with a read-only deploy key and holds no GitHub login.
 
 ## Roadmap
 
 1. Data collector (done)
 2. Pricing model and backtest, with fees (baseline, trend, special-situation and tick-data tests done; none has shown a reliable edge after fees yet)
-3. Paper trading and risk limits
-4. Live trading with small sizes
+3. Market-making simulation on real trades (in progress)
+4. Supervised live test with one-contract orders (`live_maker.py`, dry run by default)
 
 ## Secrets
 
-When live trading is added, the Kalshi key ID and private key file will be read from a local `.env`. `.gitignore` already excludes `.env`, `*.pem` and `*.key`. Never commit or share the private key.
+Nothing in the data collection or the tests needs a key. Only `live_maker.py --live` does: it reads the key ID from `KALSHI_API_KEY_ID` and the path of the private key file from `KALSHI_PRIVATE_KEY_FILE`. Keep the key file outside the repo (for example `~/.kalshi/private_key.pem`, mode 600). `.gitignore` also excludes `.env`, `*.pem` and `*.key`. Never commit or share the private key.

@@ -25,10 +25,12 @@ fi
 
 mkdir -p data
 
-sudo install -m 644 deploy/kalshi-collector.service /etc/systemd/system/kalshi-collector.service
+for service in kalshi-collector kalshi-trades; do
+  sudo install -m 644 "deploy/$service.service" "/etc/systemd/system/$service.service"
+done
 sudo systemctl daemon-reload
-sudo systemctl enable kalshi-collector
-sudo systemctl restart kalshi-collector
+sudo systemctl enable kalshi-collector kalshi-trades
+sudo systemctl restart kalshi-collector kalshi-trades
 
 sleep 3
-systemctl --no-pager --lines=5 status kalshi-collector
+systemctl --no-pager --lines=5 status kalshi-collector kalshi-trades
