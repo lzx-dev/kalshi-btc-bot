@@ -218,6 +218,9 @@ class Account:
     def fills(self, ticker: str) -> list[dict]:
         return self.call("GET", "/portfolio/fills", {"ticker": ticker, "limit": 1000}).get("fills", [])
 
+    def positions(self, ticker: str) -> list[dict]:
+        return self.call("GET", "/portfolio/positions", {"ticker": ticker}).get("market_positions", [])
+
     def resting(self) -> list[dict]:
         return self.call("GET", "/portfolio/orders", {"status": "resting", "limit": 200}).get("orders", [])
 
@@ -248,6 +251,7 @@ class Maker:
         self.db.executescript(SCHEMA)
         self.stop_file = Path(args.db).parent / "STOP"
         self.orders: dict[str, dict] = {}        # side -> {"id", "price", "ticker"}
+        self.placed: dict[str, str] = {}         # order id -> side, for every order this run has placed
         self.start_total: float | None = None
         self.stopping = ""
 
@@ -288,10 +292,13 @@ class Maker:
         filled_by_order: dict[str, float] = {}
         for f in self.account.fills(ticker):
             count = float(f["count_fp"])
-            if f.get("book_side") == "bid":
+            # Our own record of which order was which is certain; Kalshi's label is the fallback.
+            if (self.placed.get(f["order_id"]) or f.get("book_side")) == "bid":
                 yes += count
             else:
                 no += count
+            if f.get("is_taker"):
+                self.stopping = "one of our orders took a price, which must never happen"
             filled_by_order[f["order_id"]] = filled_by_order.get(f["order_id"], 0.0) + count
             new = self.db.execute(
                 "INSERT OR IGNORE INTO fills VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -302,6 +309,11 @@ class Maker:
         for side, order in list(self.orders.items()):       # an order that filled completely is no longer resting
             if filled_by_order.get(order["id"], 0.0) >= self.limits.clip - 1e-9:
                 del self.orders[side]
+        # Second opinion from Kalshi's own position figure (YES and NO net out there).
+        for position in self.account.positions(ticker):
+            net = _num(position.get("position_fp"))
+            if position.get("ticker") == ticker and net is not None and abs(net) > self.limits.net_cap + 1e-9:
+                self.stopping = f"Kalshi shows a position of {net:g} in {ticker}, above the cap of {self.limits.net_cap:g}"
         return yes, no
 
     def money_ok(self) -> bool:
@@ -346,7 +358,7 @@ class Maker:
         yes_held, no_held = self.holdings(ticker)
         buy, sell, note = choose_quotes(fair, bid, ask, self.args.offset, seconds_left, elapsed, self.args.interval)
         may_yes, may_no = allowed_sides(yes_held, no_held, self.limits)
-        if not self.money_ok():
+        if not self.money_ok() or self.stopping:
             buy = sell = None
             note = self.stopping
         wanted = {"bid": buy if may_yes else None, "ask": sell if may_no else None}
@@ -370,6 +382,8 @@ class Maker:
                         self.act(ticker, "rejected", side, price, note=str(err))
                         continue
                 self.orders[side] = {"id": order_id, "price": price, "ticker": ticker}
+                if order_id:
+                    self.placed[order_id] = side
                 self.act(ticker, "place", side, price, order_id)
         self.db.commit()
 
