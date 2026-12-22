@@ -1,6 +1,6 @@
 import unittest
 
-from maker_sim import trade_ranges
+from maker_sim import best_prices, trade_ranges
 from trades import summarise
 
 
@@ -22,6 +22,14 @@ class SummariseTest(unittest.TestCase):
         seconds, total = summarise([trade(5, 0.10, 1000, "yes", block=True)])
         self.assertEqual(seconds, {})
         self.assertEqual(total, 1000.0)
+
+
+class BestPricesTest(unittest.TestCase):
+    def test_best_bid_and_ask_from_an_order_book(self):
+        yes_bids = [["0.2900", "10247.39"], ["0.3000", "9983.51"], ["0.3100", "3005.47"]]
+        no_bids = [["0.6600", "5672.89"], ["0.6700", "6648.53"], ["0.6800", "12940.78"]]
+        self.assertEqual(best_prices(yes_bids, no_bids), (0.31, 0.32))
+        self.assertEqual(best_prices([], no_bids), (None, 0.32))
 
 
 class TradeRangesTest(unittest.TestCase):

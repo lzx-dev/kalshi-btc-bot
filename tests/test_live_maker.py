@@ -18,11 +18,18 @@ class RiskTest(unittest.TestCase):
 
 
 class QuoteTest(unittest.TestCase):
-    def quotes(self, fair=0.50, bid=0.49, ask=0.51, left=600.0, elapsed=300.0):
-        return choose_quotes(fair, bid, ask, 0.03, left, elapsed, 5.0)
+    def quotes(self, fair=0.50, bid=0.49, ask=0.51, left=600.0, elapsed=300.0, center="both"):
+        return choose_quotes(fair, bid, ask, 0.03, left, elapsed, 5.0, center)
 
     def test_quotes_sit_either_side_of_fair_value(self):
         self.assertEqual(self.quotes()[:2], (0.47, 0.53))
+
+    def test_model_alone_never_moves_an_order_closer_to_the_market(self):
+        # Model says 56%, market 49/51. Around fair value alone we would bid 50c, the best bid in the market.
+        self.assertEqual(self.quotes(fair=0.56, center="fair")[:2], (0.50, 0.59))
+        # Guarded: buy 3c under the lower estimate (the market's 50c), sell 3c over the higher (our 56c).
+        self.assertEqual(self.quotes(fair=0.56)[:2], (0.47, 0.59))
+        self.assertEqual(self.quotes(fair=0.44)[:2], (0.41, 0.53))
 
     def test_never_crosses_the_market(self):
         buy, sell, _ = self.quotes(fair=0.60, bid=0.49, ask=0.51)

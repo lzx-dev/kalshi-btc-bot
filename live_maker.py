@@ -46,7 +46,7 @@ from datetime import datetime
 from pathlib import Path
 
 from collector import COINBASE_TICKER, USER_AGENT, _num, get_json
-from maker_sim import quote_prices
+from maker_sim import best_prices, guarded_quote_prices, quote_prices
 from model import ewma_volatility, fair_probability
 
 PROD_HOST = "https://api.elections.kalshi.com"
@@ -98,7 +98,8 @@ def allowed_sides(yes_held: float, no_held: float, limits: Limits) -> tuple[bool
 
 
 def choose_quotes(fair: float | None, bid: float | None, ask: float | None, offset: float,
-                  seconds_left: float, elapsed: float, interval: float) -> tuple[float | None, float | None, str]:
+                  seconds_left: float, elapsed: float, interval: float,
+                  center: str = "both") -> tuple[float | None, float | None, str]:
     """Prices for our YES bid and YES offer (None = no order on that side), and why if we stand aside."""
     if elapsed < QUOTE_FROM:
         return None, None, "market just opened"
@@ -110,7 +111,7 @@ def choose_quotes(fair: float | None, bid: float | None, ask: float | None, offs
         return None, None, "no clean market quote"
     if abs(fair - (bid + ask) / 2.0) > MAX_DISAGREEMENT:
         return None, None, "model and market too far apart"
-    buy, sell = quote_prices(fair, offset, bid, ask)
+    buy, sell = (guarded_quote_prices if center == "both" else quote_prices)(fair, offset, bid, ask)
     return (buy if MIN_PRICE <= buy <= MAX_PRICE else None,
             sell if MIN_PRICE <= sell <= MAX_PRICE else None, "")
 
@@ -348,17 +349,25 @@ class Maker:
 
         self.reference.refresh_minutes(now)
         self.reference.refresh_basis(self.host, self.args.series, market)
+        yes_held, no_held = self.holdings(ticker)
+        may_yes, may_no = allowed_sides(yes_held, no_held, self.limits)
+        funded = self.money_ok() and not self.stopping
+
+        # Prices are read last, straight before the orders go out. The best bid and ask come from the
+        # order book: the quote inside Kalshi's market list can be half a minute old.
         spot = self.reference.spot()
+        book = get_json(f"{self.host}{API_PREFIX}/markets/{ticker}/orderbook", {"depth": 3}, retries=1)
+        book = book.get("orderbook_fp") or {}
+        bid, ask = best_prices(book.get("yes_dollars") or [], book.get("no_dollars") or [])
+        now = time.time()
         seconds_left, elapsed = _epoch(market["close_time"]) - now, now - _epoch(market["open_time"])
-        bid, ask = _num(market.get("yes_bid_dollars")), _num(market.get("yes_ask_dollars"))
         fair = None
         if spot and strike and self.reference.vol and self.reference.basis is not None and seconds_left > 0:
             fair = fair_probability(spot + self.reference.basis, strike, seconds_left, self.reference.vol)
 
-        yes_held, no_held = self.holdings(ticker)
-        buy, sell, note = choose_quotes(fair, bid, ask, self.args.offset, seconds_left, elapsed, self.args.interval)
-        may_yes, may_no = allowed_sides(yes_held, no_held, self.limits)
-        if not self.money_ok() or self.stopping:
+        buy, sell, note = choose_quotes(fair, bid, ask, self.args.offset, seconds_left, elapsed, self.args.interval,
+                                        self.args.center)
+        if not funded:
             buy = sell = None
             note = self.stopping
         wanted = {"bid": buy if may_yes else None, "ask": sell if may_no else None}
@@ -390,8 +399,9 @@ class Maker:
     def run(self) -> None:
         deadline = time.monotonic() + self.args.hours * 3600
         signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
-        log.info("%s run on %s, quoting %.0fc from fair value, %.0f contract(s) per order", self.mode.upper(),
-                 self.args.series, self.args.offset * 100, self.limits.clip)
+        log.info("%s run on %s, quoting %.0fc outside %s, %.0f contract(s) per order", self.mode.upper(),
+                 self.args.series, self.args.offset * 100,
+                 "fair value and the market mid" if self.args.center == "both" else "fair value", self.limits.clip)
         try:
             if self.account:
                 self.cancel_everything("left over from an earlier run")
@@ -433,6 +443,9 @@ def main() -> None:
     parser.add_argument("--demo", action="store_true", help="use Kalshi's demo exchange instead of the real one")
     parser.add_argument("--series", default="KXBTC15M")
     parser.add_argument("--offset", type=float, default=0.03, help="distance of each order from fair value, dollars (default 0.03)")
+    parser.add_argument("--center", choices=["both", "fair"], default="both",
+                        help="both: orders stay --offset outside our fair value AND the market mid (default); "
+                             "fair: around our fair value only")
     parser.add_argument("--interval", type=float, default=5.0, help="seconds between re-pricing (default 5)")
     parser.add_argument("--hours", type=float, default=24.0, help="stop after this many hours (default 24)")
     parser.add_argument("--clip", type=float, default=1.0, help="contracts per order (default 1)")

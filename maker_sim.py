@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import json
 import math
 import sqlite3
 import statistics
@@ -134,6 +135,13 @@ def trade_ranges(seconds: dict[int, tuple], times: list[float], step: float) -> 
     return lows, highs
 
 
+def best_prices(yes_bids: list, no_bids: list) -> tuple[float | None, float | None]:
+    """Best YES bid and YES ask from an order book; a NO bid at p is a YES offer at 1 - p."""
+    bid = max((float(level[0]) for level in yes_bids), default=None)
+    no_bid = max((float(level[0]) for level in no_bids), default=None)
+    return bid, None if no_bid is None else round(1.0 - no_bid, 4)
+
+
 def load_collector(path: str, trades: str | None = None) -> list[Path]:
     """The collector's 5-second snapshots; with `trades` (from trades.py), also the real trades between them."""
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
@@ -171,9 +179,12 @@ def load_collector(path: str, trades: str | None = None) -> list[Path]:
             continue
         basis = statistics.median(recent_basis)
         p = Path(ticker, close_ts, 1 if result == "yes" else 0, 5.0)
-        for ts, bid, ask in db.execute(
-                "SELECT ts, yes_bid, yes_ask FROM quotes WHERE ticker = ? AND ts >= ? AND ts <= ? ORDER BY ts",
+        # Best prices come from the order book snapshots. The quote in Kalshi's market list (the
+        # collector's "quotes" table) can be half a minute old, which is far too stale for this.
+        for ts, yes_bids, no_bids in db.execute(
+                "SELECT ts, yes_bids, no_bids FROM orderbooks WHERE ticker = ? AND ts >= ? AND ts <= ? ORDER BY ts",
                 (ticker, open_ts, close_ts)):
+            bid, ask = best_prices(json.loads(yes_bids), json.loads(no_bids))
             clean = bid is not None and ask is not None and 0.0 < bid < ask < 1.0 and ask - bid <= MAX_SPREAD
             price, vol, left = spot_at(ts), vol_at(ts), close_ts - ts
             p.ts.append(ts)
@@ -226,6 +237,16 @@ def quote_prices(middle: float, offset: float, bid: float, ask: float) -> tuple[
     return buy, sell
 
 
+def guarded_quote_prices(fair: float, offset: float, bid: float, ask: float) -> tuple[float, float]:
+    """Like quote_prices, but `offset` away from both our fair value and the market's mid-price.
+
+    The model alone never moves an order closer to the market: we buy only below both estimates
+    and sell only above both.
+    """
+    mid = (bid + ask) / 2.0
+    return quote_prices(min(fair, mid), offset, bid, ask)[0], quote_prices(max(fair, mid), offset, bid, ask)[1]
+
+
 def simulate(paths: list[Path], offset: float, center: str, rule: str) -> list[list[Fill]]:
     """Fills per market for quotes `offset` either side of fair value (or of the market mid).
 
@@ -245,8 +266,10 @@ def simulate(paths: list[Path], offset: float, center: str, rule: str) -> list[l
             if left > 900 - QUOTE_FROM or left - p.step < QUOTE_UNTIL or p.bid[i] is None or p.fair[i] is None:
                 continue
             mid = p.mid(i)
-            middle = p.fair[i] if center == "fair" else mid
-            buy, sell = quote_prices(middle, offset, p.bid[i], p.ask[i])
+            if center == "both":
+                buy, sell = guarded_quote_prices(p.fair[i], offset, p.bid[i], p.ask[i])
+            else:
+                buy, sell = quote_prices(p.fair[i] if center == "fair" else mid, offset, p.bid[i], p.ask[i])
 
             if rule in ("trade", "touch"):
                 low, high = p.low[i], p.high[i]
@@ -358,6 +381,7 @@ def main() -> None:
     print(f"{CLIP} contracts per fill, one-sided position capped at {CAP} per market, held to settlement, no maker fee\n")
 
     for center, title in (("fair", "Quotes placed around our model's fair value"),
+                          ("both", "Quotes placed outside both our fair value and the market's mid-price"),
                           ("mid", "Quotes placed around the market's own mid-price (no model)")):
         print(title)
         for rule, meaning in rules:
