@@ -13,23 +13,30 @@ live test when there is one.
   3. Variants: smaller position cap, quotes shifted against the open position,
      standing aside after fast moves, blending the model with the market price,
      quoting only part of the 15 minutes.
+  4. Speed (needs --spot-seconds from spot_history.py): the same baseline with
+     fair value computed from a Coinbase price that is 0, 1, 2 ... seconds old
+     when the orders go out.
 
 To keep the comparison honest the variants were fixed before looking at results;
 choose on the earlier 60% of markets and confirm on the later 40%.
 
     python maker_research.py --collector data/kalshi_btc.sqlite --trades data/trades.sqlite \\
-        --live data/live_maker.sqlite
+        --live data/live_maker.sqlite --spot-seconds data/spot_seconds.sqlite
 """
 
 from __future__ import annotations
 
 import argparse
 import bisect
+import copy
 import math
 import sqlite3
+import statistics
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
-from maker_sim import CLIP, QUOTE_FROM, Path, load_collector, quote_prices, t_stat
+from maker_sim import BASIS_WINDOW_MARKETS, CLIP, QUOTE_FROM, VOL_WINDOW_MINUTES, Path, load_collector, quote_prices, t_stat
+from model import ewma_volatility, fair_probability
 
 EPS = 1e-9
 
@@ -244,11 +251,106 @@ def variants(paths: list[Path]) -> None:
     print("   on the later markets. With this many variants tried, one or two will look good by luck alone.")
 
 
+# ---------- day by day ----------
+
+def by_day(paths: list[Path]) -> None:
+    """How much the baseline's result moves from one day to the next (days in UTC)."""
+    print("\nDay by day: baseline, 3c either side of fair value; profit in $ for 10 contracts per fill")
+    print(f"   {'day':<12}{'markets':>8}{'fills':>7}{'1 min':>8}{'certain $':>11}{'t':>6}{'optimistic $':>14}{'t':>6}")
+    days: dict[str, list[Path]] = {}
+    for p in paths:
+        days.setdefault(datetime.fromtimestamp(p.close_ts - 1, timezone.utc).strftime("%Y-%m-%d"), []).append(p)
+    totals = []
+    for day, group in sorted(days.items()):
+        count, _, mark, total, t = summary(simulate(group, Variant("day"), "trade"))
+        _, _, _, total_hope, t_hope = summary(simulate(group, Variant("day"), "touch"))
+        totals.append(total / len(group))
+        print(f"   {day:<12}{len(group):>8}{count:>7}{mark:>7.2f}c{total:>11.0f}{t:>6.2f}{total_hope:>14.0f}{t_hope:>6.2f}")
+    if len(totals) > 2:
+        print(f"   per market and day, certain fills: mean ${statistics.mean(totals):.2f}, "
+              f"spread between days (sd) ${statistics.stdev(totals):.2f}")
+
+
+# ---------- 4. speed ----------
+
+def refair(paths: list[Path], collector: str, prices: dict[int, float], lag: int) -> list[Path]:
+    """The same markets with fair value from per-second Coinbase prices that are `lag` extra seconds old.
+
+    A decision at time t uses the last trade of the newest complete second before t, minus `lag` seconds.
+    """
+    seconds = sorted(prices)
+
+    def at(second: int, max_age: int = 20) -> float | None:
+        i = bisect.bisect_right(seconds, second) - 1
+        return prices[seconds[i]] if i >= 0 and second - seconds[i] <= max_age else None
+
+    vols: dict[int, float | None] = {}
+
+    def vol(minute: int) -> float | None:
+        if minute not in vols:
+            closes = [c for c in (at(t - 1, 30) for t in range(minute - 60 * VOL_WINDOW_MINUTES, minute + 1, 60))
+                      if c is not None]
+            vols[minute] = ewma_volatility(closes) if len(closes) > 30 else None
+        return vols[minute]
+
+    db = sqlite3.connect(f"file:{collector}?mode=ro", uri=True)
+    info = {ticker: (datetime.fromisoformat(opened.replace("Z", "+00:00")).timestamp(), strike)
+            for ticker, opened, strike in db.execute(
+                "SELECT ticker, open_time, floor_strike FROM markets WHERE floor_strike IS NOT NULL AND open_time IS NOT NULL")}
+    db.close()
+    out, recent = [], []
+    for p in paths:    # already in time order
+        opened, strike = info[p.ticker]
+        before = [prices[s] for s in range(int(opened) - 60, int(opened)) if s in prices]
+        if len(before) >= 30:
+            recent.append(strike - sum(before) / len(before))
+            del recent[:-BASIS_WINDOW_MARKETS]
+        q = copy.copy(p)
+        q.fair = []
+        basis = statistics.median(recent) if recent else None
+        for ts, old in zip(p.ts, p.fair):
+            known = math.floor(ts) - 1 - lag
+            price, v = at(known), vol(int(ts) - int(ts) % 60)
+            usable = old is not None and basis is not None and price is not None and v
+            q.fair.append(fair_probability(price + basis, strike, p.close_ts - ts, v) if usable else None)
+        out.append(q)
+    return out
+
+
+def speed(paths: list[Path], collector: str, spot_path: str) -> None:
+    db = sqlite3.connect(f"file:{spot_path}?mode=ro", uri=True)
+    prices = dict(db.execute("SELECT ts, price FROM spot_seconds"))
+    db.close()
+    first, last = min(prices), max(prices)
+    covered = [p for p in paths if first <= p.ts[0] - 3600 and last >= p.close_ts - 60]
+    cut = int(len(covered) * 0.6)
+    print(f"\n4. Speed: how old the Coinbase price is when orders go out ({len(covered)} markets with per-second prices)")
+    print("   baseline strategy; profit in $ for 10 contracts per fill")
+    print(f"   {'price age':<34}{'quote':>6}{'fills':>7}{'1 min':>8}{'all $':>9}{'t':>6}{'early t':>8}{'late t':>7}"
+          f"{'optimistic $':>14}{'t':>6}{'late t':>7}")
+
+    def rows(label: str, group: list[Path]) -> None:
+        for offset in (0.01, 0.03, 0.05):
+            v = Variant("speed", offset=offset)
+            sure, hope = simulate(group, v, "trade"), simulate(group, v, "touch")
+            count, _, mark, total, t = summary(sure)
+            _, _, _, total_hope, t_hope = summary(hope)
+            print(f"   {label:<34}{offset * 100:>5.0f}c{count:>7}{mark:>7.2f}c{total:>9.0f}{t:>6.2f}"
+                  f"{summary(sure[:cut])[4]:>8.2f}{summary(sure[cut:])[4]:>7.2f}{total_hope:>14.0f}{t_hope:>6.2f}"
+                  f"{summary(hope[cut:])[4]:>7.2f}")
+
+    rows("collector's own 5-second sample", covered)
+    for lag in (0, 1, 2, 3, 5):
+        rows(f"per-second price, {lag}s extra delay", refair(covered, collector, prices, lag))
+    print("   If speed is what matters, results should fall steadily as the delay grows.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--collector", default="data/kalshi_btc.sqlite")
     parser.add_argument("--trades", default="data/trades.sqlite")
     parser.add_argument("--live", help="log of the live test (data/live_maker.sqlite)")
+    parser.add_argument("--spot-seconds", help="per-second Coinbase prices from spot_history.py")
     args = parser.parse_args()
 
     if args.live:
@@ -256,6 +358,9 @@ def main() -> None:
     paths = load_collector(args.collector, args.trades)
     breakdown(paths)
     variants(paths)
+    by_day(paths)
+    if args.spot_seconds:
+        speed(paths, args.collector, args.spot_seconds)
 
 
 if __name__ == "__main__":
